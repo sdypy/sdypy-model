@@ -1,718 +1,550 @@
+"""Assembly of the collocation matrices."""
+import threading
+
 import numpy as np
 from tqdm.auto import tqdm
 
-from .quadrature import (standard_triangle_quad, 
-                         duffy_rule, 
-                         telles_rule,
-                         barycentric_projection,
-                         shape_functions_P1,
-                         map_to_physical_triangle_batch)
-
-from .mesh import Mesh
 from .elements import ContinuousP1Mesh, DiscontinuousP1Mesh
-from .integrators import ElementIntegratorCollocation
+from .integrators import (OPERATORS, ElementIntegratorCollocation,
+                          p1_gradients)
+from .kernels import G, dG_dr
+from .mesh import Mesh
+from .quadrature import (duffy_rule,
+                         gauss_legendre_1d,
+                         map_to_physical_batch_rules,
+                         map_to_physical_triangle_batch,
+                         shape_functions_P1,
+                         standard_triangle_quad)
+
+try:
+    import numba
+except ImportError:                 # optional dependency
+    numba = None
+else:
+    from . import _numba_backend as numba_backend
+
+BACKENDS = ("auto", "numba", "numpy")
 
 
-class _CollocationCache:
+def _resolve_backend(backend: str) -> str:
+    """Replace "auto" by "numba" if it is installed, else by "numpy"."""
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+    if backend == "auto":
+        return "numpy" if numba is None else "numba"
+    if backend == "numba" and numba is None:
+        raise ImportError("backend='numba' needs numba: "
+                          "pip install sdypy-model[fast]")
+    return backend
+
+
+def _near_elements(integrator, m, grad_N, local, ops, x, n_x, near,
+                   y_reg, w_reg, N_reg, own=-1) -> None:
+    """Add the near elements of one row to ``local``; ``own`` contains x."""
+    res = integrator.near_block(ops, x, n_x, y_reg[near], w_reg[near], N_reg,
+                                m.v0[near], m.e1[near], m.e2[near],
+                                m.n_hat[near], grad_N[near],
+                                in_plane=near == own)
+    for op in ops:
+        local[op][near] += res[op]
+
+
+class _CollocationAssembler:
+    """Common part of the collocation assemblers.
+
+    Holds the options and the quadrature data, changes the frequency and
+    selects the backend. ``kind`` names the row kernel: "c", "off_node" or
+    "dc".
     """
-    Geometry + quadrature cache for Collocation. Useful for k-sweeping.
-    Caches quadrature points mapped to physical elements for:
-      - regular elements (all elements at once)
-      - Telles rule (per node-element pair)
-      - Duffy rule (per node-element pair)
-    """
-    def __init__(self, 
-                 mesh: Mesh, 
-                 quad_order: int):
-        self.m = mesh
+    kind: str
+
+    def __init__(self, element_mesh, integrator, quad_order, near_threshold,
+                 backend, n_threads):
+        self.element_mesh = element_mesh
+        self.mesh = element_mesh.mesh
+        self.integrator = integrator
         self.quad_order = quad_order
+        self.near_threshold = near_threshold
+        self.backend = _resolve_backend(backend)
+        self.n_threads = n_threads
+        self.num_dofs = element_mesh.num_dofs
 
-        self.xi_eta_reg, self.w_reg = standard_triangle_quad(self.quad_order)
+        # Standard rule on all elements; independent of k
+        m = self.mesh
+        xi_eta, w = standard_triangle_quad(quad_order)
+        self._N_reg = shape_functions_P1(xi_eta)                  # (Q, 3)
+        self._y_reg, a2 = map_to_physical_triangle_batch(xi_eta, m.v0, m.e1,
+                                                         m.e2)    # (M, Q, 3)
+        self._w_reg = w[None, :] * a2[:, None]                    # (M, Q)
+        self._grad_N = p1_gradients(m.v0, m.e1, m.e2)
+        self._pack = None                # numba packed arrays (lazy)
 
-        self.N_reg = shape_functions_P1(self.xi_eta_reg) 
+    def set_k(self, k: float) -> None:
+        """Set a new wavenumber and reuse the geometry (frequency sweeps).
 
-        xi = self.xi_eta_reg; w = self.w_reg
-        yq, a2 = map_to_physical_triangle_batch(
-            xi, self.m.v0, self.m.e1, self.m.e2
-        )
-        self._y_reg = yq
-        self._w_reg_phys = (w[None, :] * a2[:, None])
+        Parameters
+        ----------
+        k : float
+            Wavenumber.
 
-        self._telles = {}
-        self._duffy  = {}
+        Notes
+        -----
+        This also changes the mesh and the integrator, which other assemblers
+        may share. Boundary data and matrices assembled before stay as they
+        are: assemble again, and update boundary data that depend on the
+        frequency.
+        """
+        self.integrator.k = k
+        self.mesh.k = k
+        self.mesh.freq = k * self.mesh.c0 / (2.0 * np.pi)
 
-    def get_regular(self, 
-                    elem_idx: np.ndarray):
+    def set_frequency(self, freq: float) -> None:
+        """Set a new frequency and reuse the geometry (see ``set_k``).
 
-        return (self._y_reg[elem_idx], 
-                self._w_reg_phys[elem_idx], 
-                self.N_reg)
+        Parameters
+        ----------
+        freq : float
+            Frequency in Hz.
+        """
+        self.set_k(2.0 * np.pi * freq / self.mesh.c0)
 
-    def get_telles(self, 
-                   node_idx: int, 
-                   elem: int):
-        key = (node_idx, elem)
-        if key not in self._telles:
-            x = self.m.mesh_nodes[node_idx]
-            xi_star, eta_star = barycentric_projection(x, 
-                                                       self.m.v0[elem], 
-                                                       self.m.e1[elem], 
-                                                       self.m.e2[elem])
-            xi_eta, w = telles_rule(u_star=xi_star, v_star=eta_star, n_leg=10)
-            yq, a2 = map_to_physical_triangle_batch(xi_eta,
-                                                    self.m.v0[elem:elem+1],
-                                                    self.m.e1[elem:elem+1],
-                                                    self.m.e2[elem:elem+1])
-            Nq = shape_functions_P1(xi_eta)
-            self._telles[key] = (yq[0], w * a2[0], Nq)
-        return self._telles[key]
+    def assemble(self, operator: str, verbose: bool = True) -> np.ndarray:
+        """Assemble the matrix of one boundary operator.
 
-    def get_duffy(self, node_idx: int, elem: int):
-        key = (node_idx, elem)
-        if key not in self._duffy:
+        Parameters
+        ----------
+        operator : {"S", "D", "Kp", "NReg"}
+            Operator (see ``ElementIntegratorCollocation``).
+        verbose : bool, default True
+            Show a progress bar.
 
-            conn = self.m.mesh_elements[elem]
-            loc = int(np.where(conn == node_idx)[0][0])
-            xi_eta, w = duffy_rule(n_leg=10, sing_vert_int=loc)
-            yq, a2 = map_to_physical_triangle_batch(xi_eta,
-                                                    self.m.v0[elem:elem+1],
-                                                    self.m.e1[elem:elem+1],
-                                                    self.m.e2[elem:elem+1])
-            Nq = shape_functions_P1(xi_eta)
-            self._duffy[key] = (yq[0], w * a2[0], Nq)
-        return self._duffy[key]
+        Returns
+        -------
+        ndarray, shape (num_dofs, num_dofs)
+            Dense complex matrix.
+
+        Raises
+        ------
+        ValueError
+            See ``assemble_many``.
+        """
+        return self.assemble_many((operator,), verbose=verbose)[operator]
+
+    def assemble_many(self,
+                      ops: tuple[str, ...] = ("S", "D", "Kp", "NReg"),
+                      verbose: bool = True) -> dict[str, np.ndarray]:
+        """Assemble several operator matrices in one pass.
+
+        r, G and dG/dr are computed once and shared by the operators.
+
+        Parameters
+        ----------
+        ops : tuple of str, default ("S", "D", "Kp", "NReg")
+            Operators (see ``ElementIntegratorCollocation``).
+        verbose : bool, default True
+            Show a progress bar.
+
+        Returns
+        -------
+        dict of str to ndarray, shape (num_dofs, num_dofs)
+            Dense complex matrix of each operator.
+
+        Raises
+        ------
+        ValueError
+            Unknown operator, or the integrator and the mesh have different
+            wavenumbers.
+        """
+        ops = tuple(dict.fromkeys(ops))
+        bad = [op for op in ops if op not in OPERATORS]
+        if bad:
+            raise ValueError(f"Unknown operator(s) {bad}")
+        if not np.isclose(self.integrator.k, self.mesh.k, rtol=1e-9, atol=0.0):
+            raise ValueError(f"integrator.k = {self.integrator.k} differs "
+                             f"from mesh.k = {self.mesh.k}. Change the "
+                             f"frequency with set_k or set_frequency.")
+        if self.backend == "numba":
+            return self._assemble_numba(ops, verbose)
+        return self._assemble_numpy(ops, verbose)
+
+    def _assemble_numba(self, ops, verbose) -> dict[str, np.ndarray]:
+        """Run the numba row kernel in a worker thread.
+
+        The kernel (compiled with ``nogil=True``) runs over all rows at once,
+        and this thread polls the per-row ``done`` flags to drive tqdm.
+        Splitting the rows into chunks instead would add a thread barrier per
+        chunk (≈ 4 ms each on a hybrid P/E-core CPU).
+        """
+        if self._pack is None:
+            self._pack = numba_backend.pack(self)
+        n_threads = numba.get_num_threads()
+        if self.n_threads is not None:
+            n_threads = min(int(self.n_threads),
+                            numba.config.NUMBA_NUM_THREADS)
+        done = np.zeros(self.num_dofs, dtype=np.uint8)
+        result, err = {}, []
+
+        def work():
+            try:
+                # thread-local setting: the caller's value is not changed
+                numba.set_num_threads(n_threads)
+                result.update(numba_backend.assemble(self, ops, self._pack,
+                                                     done=done))
+            except BaseException as exc:      # re-raised below
+                err.append(exc)
+
+        worker = threading.Thread(target=work, daemon=True)
+        with tqdm(total=self.num_dofs, disable=not verbose,
+                  desc=f"Assembling {'/'.join(ops)} (numba)") as bar:
+            worker.start()
+            shown = 0
+            while worker.is_alive():
+                worker.join(0.1)
+                n = int(np.count_nonzero(done))
+                bar.update(n - shown)
+                shown = n
+        if err:
+            raise err[0]
+        return result
+
+    def _assemble_numpy(self, ops, verbose) -> dict[str, np.ndarray]:
+        """Assemble with NumPy (reference path); defined by the subclasses."""
+        raise NotImplementedError
 
 
-class ContinuousAssembler:
-    """
-    Collocation BEM assembler for continuous P1 elements.
+class ContinuousAssembler(_CollocationAssembler):
+    """Collocation assembler for continuous P1 elements.
 
-    This class computes collocation matrices for:
+    Parameters
+    ----------
+    mesh : ContinuousP1Mesh or Mesh
+        Element mesh. A bare ``Mesh`` is wrapped with the default options.
+    integrator : ElementIntegratorCollocation
+        Element integrator, with the same wavenumber as the mesh.
+    quad_order : {1, 3, 7}, default 7
+        Number of points of the standard triangle rule.
+    near_threshold : float, default 2.0
+        Elements whose centroid is closer than this factor times their longest
+        edge are integrated with the near-singular rule.
+    backend : {"auto", "numba", "numpy"}, default "auto"
+        "numba" uses compiled multi-core kernels (extra
+        ``sdypy-model[fast]``), "numpy" the reference path. "auto" uses numba
+        if it is installed.
+    n_threads : int, optional
+        Number of threads of the numba backend, limited to the maximum of
+        numba. By default numba's own setting (all cores).
 
-    - Single-layer potential (``S``)
-    - Double-layer potential (``D``)
-    - Adjoint double-layer (``Kp``)
-    - Regularized hypersingular operator (``NReg``)
+    Attributes
+    ----------
+    num_dofs : int
+        Number of rows and columns of the matrices.
 
-    The raw hypersingular operator (``N``) is intentionally not assemblable:
-    its 1/r^3 kernel is not integrable by the Duffy/Telles rules on singular
-    and near-singular pairs. Use ``NReg`` instead.
-
-    The assembler holds the mesh and integrator so that expensive data
-    (geometry, connectivity, etc.) is reused across operators.
-    
-    This is your original CollocationAssembler, renamed for clarity.
+    Raises
+    ------
+    ValueError
+        Unknown backend.
+    ImportError
+        ``backend="numba"``, but numba is not installed.
     """
 
     def __init__(self,
                  mesh: ContinuousP1Mesh | Mesh,
                  integrator: ElementIntegratorCollocation,
-                 quad_order: int = 3,
-                 near_threshold: float = 2.0):
+                 quad_order: int = 7,
+                 near_threshold: float = 2.0,
+                 backend: str = "auto",
+                 n_threads: int | None = None):
+        if isinstance(mesh, Mesh):
+            mesh = ContinuousP1Mesh(mesh)
+        super().__init__(mesh, integrator, quad_order, near_threshold,
+                         backend, n_threads)
+        self.kind = "c"
+        if mesh.off_node_mesh is not None:
+            # Off-node collocation uses the discontinuous row assembly. The
+            # edge terms cancel between elements for a continuous field.
+            self.kind = "off_node"
+            self._off_node = DiscontinuousAssembler(
+                mesh.off_node_mesh, integrator, quad_order=quad_order,
+                near_threshold=near_threshold, edge_terms=False,
+                backend="numpy")
+
+    def _assemble_numpy(self, ops, verbose) -> dict[str, np.ndarray]:
+        """Assemble with NumPy (reference path).
+
+        Elements around the node use the Duffy rule (K' is zero there), near
+        elements the closed-form rule and all others the standard rule.
         """
-        Initialize the continuous collocation assembler.
+        if self.kind == "off_node":
+            return self._assemble_off_node(ops, verbose)
+        m = self.mesh
+        Nn, Ne = m.num_nodes, m.num_elements
+        A = {op: np.zeros((Nn, Nn), dtype=np.complex128) for op in ops}
+        conn = m.mesh_elements
+        conn_flat = conn.ravel()
+        thr = self.near_threshold * m.char_length
+        grad_N = self._grad_N
+        y_reg, w_reg, N_reg = self._y_reg, self._w_reg, self._N_reg
+        duffy_ref = [duffy_rule(n_leg=10, sing_vert_int=loc)
+                     for loc in range(3)]
+        duffy_xi = np.stack([d[0] for d in duffy_ref])     # (3, Q, 2)
+        duffy_w = np.stack([d[1] for d in duffy_ref])      # (3, Q)
+        # K' on elements through x: zero with the facet normal (r_hat.n = 0);
+        # the averaged nodal normal would give a log-divergent integral.
+        ops_sing = tuple(op for op in ops if op != "Kp")
+        local = {op: np.zeros((Ne, 3), dtype=np.complex128) for op in ops}
 
-        Args:
-            mesh (ContinuousP1Mesh | Mesh): Geometry and discretization data.
-                Can accept either the new wrapper or legacy Mesh object.
-            integrator (ElementIntegratorCollocation): Local integration engine.
-            quad_order (int, optional): Order of standard triangle quadrature.
-                Defaults to 3.
-            near_threshold (float, optional): Distance factor for near-singular
-                detection. Defaults to 2.0.
-        """
-        # Handle both legacy Mesh and new ContinuousP1Mesh
-        if isinstance(mesh, ContinuousP1Mesh):
-            self.element_mesh = mesh
-            self.mesh = mesh.mesh
-        else:
-            # Legacy support: wrap bare Mesh object
-            self.element_mesh = ContinuousP1Mesh(mesh)
-            self.mesh = mesh
-            
-        self.integrator = integrator
-        self.quad_order = quad_order
-        self.near_threshold = near_threshold
+        for node_idx in tqdm(range(Nn), desc=f"Assembling {'/'.join(ops)}",
+                             disable=not verbose):
+            x = m.mesh_nodes[node_idx]
+            n_x = m.node_n_hat[node_idx]
+            sing = m.node_in_el[node_idx]
+            d = np.linalg.norm(m.centroids - x, axis=1)
+            near_mask = d < thr
+            near_mask[sing] = False
+            reg_mask = ~near_mask
+            reg_mask[sing] = False
+            near = np.flatnonzero(near_mask)
+            reg = np.flatnonzero(reg_mask)
+            for op in ops:
+                local[op][:] = 0.0
 
-        self.Nn = self.mesh.num_nodes
-        self.Ne = self.mesh.num_elements
+            if reg.size:
+                res = self.integrator.fused_block(ops, x, n_x, y_reg[reg],
+                                                  w_reg[reg], N_reg,
+                                                  m.n_hat[reg], grad_N[reg])
+                for op in ops:
+                    local[op][reg] = res[op]
 
-        self.cache = _CollocationCache(self.mesh, quad_order)
+            if near.size:
+                _near_elements(self.integrator, m, grad_N, local, ops, x, n_x,
+                               near, y_reg, w_reg, N_reg)
 
-    def assemble(self, operator: str, verbose: bool = True) -> np.ndarray:
-        """
-        Assemble the collocation matrix for a boundary operator.
+            if sing.size and ops_sing:
+                locs = np.argmax(conn[sing] == node_idx, axis=1)
+                y, wp, Nq = map_to_physical_batch_rules(
+                    duffy_xi[locs], m.v0[sing], m.e1[sing], m.e2[sing],
+                    duffy_w[locs])
+                res = self.integrator.fused_block(ops_sing, x, n_x, y, wp, Nq,
+                                                  m.n_hat[sing], grad_N[sing])
+                for op in ops_sing:
+                    local[op][sing] += res[op]
 
-        Args:
-            operator (str): One of ``{"S", "D", "Kp", "NReg"}``. The raw
-                hypersingular ``"N"`` is not assemblable (see class docstring);
-                requesting it raises ``NotImplementedError``.
-            verbose (bool): Show progress bar if True.
-
-        Returns:
-            np.ndarray: Dense matrix of shape (num_nodes, num_nodes) containing
-            the collocation coefficients for the selected operator.
-        """
-        if operator not in {"S", "D", "Kp", "N", "NReg"}:
-            raise ValueError(f"Unknown operator {operator}")
-        if operator == "N":
-            raise NotImplementedError(
-                "The raw hypersingular operator 'N' cannot be assembled on a "
-                "boundary mesh: its 1/r^3 kernel is not integrable by the "
-                "Duffy/Telles rules on singular and near-singular element "
-                "pairs, so those contributions diverge under quadrature "
-                "refinement. Use the regularized form 'NReg' (what the "
-                "Burton-Miller solve uses)."
-            )
-
-        # prepare an empty matrix to fill
-        A = np.zeros((self.Nn, self.Nn), dtype=np.complex128)
-
-        # for each node:
-        for node_idx in tqdm(range(self.Nn), 
-                             desc=f"Assembling {operator} matrix",
-                             disable = not verbose):
-            x = self.mesh.mesh_nodes[node_idx]
-            n_x = self.mesh.node_n_hat[node_idx]
-
-            sing, near, reg = self.classify_elements(x, node_idx)
-
-            if len(sing) > 0:
-                for elem in sing:
-                    if operator == "NReg":
-                        conn = self.mesh.mesh_elements[elem]
-                        try:
-                            loc = int(np.where(conn == node_idx)[0][0])
-                        except Exception:
-                            loc = 0  # fallback
-                        xi_eta, w = duffy_rule(n_leg=10, sing_vert_int=loc)
-                        row = self.call_integrator(operator, x, n_x,
-                                                   np.array([elem]),
-                                                xi_eta, w, Nq=None, n_y=None)
-                    else:
-                        yq, w_phys, Nq = self.cache.get_duffy(node_idx, elem)
-                        n_y = self.mesh.n_hat[elem:elem+1] if operator in \
-                            {"D", "N"} else None
-                        row = self.call_integrator(operator, x, n_x, 
-                                                np.array([elem]), 
-                                                yq[None, :, :], 
-                                                w_phys[None, :], 
-                                                Nq,
-                                                n_y)
-                    nodes = self.mesh.mesh_elements[elem]
-                    for local, node in enumerate(nodes):
-                        A[node_idx, node] += row[0, local]
-
-            for elem in near:
-                if operator == "NReg":
-                    xi_star, eta_star = barycentric_projection(
-                        x, self.mesh.v0[elem], 
-                        self.mesh.e1[elem], self.mesh.e2[elem]
-                    )
-                    xi_eta, w = telles_rule(u_star=xi_star, 
-                                            v_star=eta_star, 
-                                            n_leg=10)
-                    row = self.call_integrator(operator, x, n_x,
-                                            np.array([elem]),
-                                            xi_eta, w, Nq=None, n_y=None)
-                else:
-                    yq, w_phys, Nq = self.cache.get_telles(node_idx, elem)
-                    n_y = self.mesh.n_hat[elem:elem+1] if operator in {"D", "N"}\
-                        else None
-                    row = self.call_integrator(operator, x, n_x, 
-                                            np.array([elem]), 
-                                            yq[None, :, :], 
-                                            w_phys[None, :], 
-                                            Nq,
-                                            n_y)
-                nodes = self.mesh.mesh_elements[elem]
-                for local, node in enumerate(nodes):
-                    A[node_idx, node] += row[0, local]
-
-            if len(reg) > 0:
-                if operator == "NReg":
-                    xi_eta, w = standard_triangle_quad(self.quad_order)
-                    vals = self.call_integrator(operator, x, n_x, 
-                                                reg, 
-                                                xi_eta, 
-                                                w, 
-                                                Nq=None, 
-                                                n_y=None)
-                    for el, row in zip(self.mesh.mesh_elements[reg], vals):
-                        for local, node in enumerate(el):
-                            A[node_idx, node] += row[local]
-
-                else:
-                    y_phys, w_phys, N = self.cache.get_regular(reg)
-                    n_y = self.mesh.n_hat[reg] if operator in {"D", "N"} else None
-                    vals = self.call_integrator(operator, x, n_x, reg,
-                                                y_phys, w_phys, N,
-                                                n_y)
-                    
-                    for el, row in zip(self.mesh.mesh_elements[reg], vals):
-                        for local, node in enumerate(el):
-                            A[node_idx, node] += row[local]
+            for op in ops:
+                vals = local[op].ravel()
+                A[op][node_idx] = (np.bincount(conn_flat, vals.real, Nn)
+                                   + 1j * np.bincount(conn_flat, vals.imag, Nn))
         return A
-    
-    def call_integrator(self,
-                        operator: str,
-                        x: np.ndarray,
-                        n_x: np.ndarray | None,
-                        elem_idx: np.ndarray | None,
-                        xi_eta: np.ndarray,
-                        w: np.ndarray,
-                        Nq: np.ndarray | None,
-                        n_y: np.ndarray | None = None) -> np.ndarray:
-        """
-        Dispatch to the correct integrator method.
-        Args:
-            operator (str): Operator key (``S``, ``D``, ``Kp``, ``N`` or 
-                "NReg").
-            x (np.ndarray): Collocation point, shape (3,).
-            n_x (np.ndarray): Outward normal at the collocation point, shape 
-                (3,).
-            elem_idx (np.ndarray): Indices of source elements.
-            xi_eta (np.ndarray): Quadrature points, shape (K, Q, 3).
-            w (np.ndarray): Quadrature weights, shape (K, Q).
-            Nq (np.ndarray): Shape functions at quadrature points, shape (Q, 3).
-            n_y (np.ndarray | None): Outward normals at source elements, 
-                shape (len(elem_idx), 3). Required for ``D``, ``N`` and 
-                ``NReg``.
 
-        Returns:
-            np.ndarray: Local element contributions, shape (len(elem_idx), 3).
-        """
-        
-        if operator == "S":
-            return self.integrator.single_layer(x = x,
-                                                y_phys = xi_eta,
-                                                w_phys = w,
-                                                shape_functions=Nq)
-        if operator == "D":
-            if n_y is None:
-                raise ValueError("n_y must be provided for double-layer \
-                                 operator")
-            return self.integrator.double_layer(x = x,
-                                               y_phys = xi_eta,
-                                               w_phys = w,
-                                               shape_functions=Nq,
-                                               n_y = n_y)
-        if operator == "Kp":
-            return self.integrator.adjoint_double_layer(x = x,
-                                                       x_normal = n_x,
-                                                       y_phys = xi_eta,
-                                                       w_phys = w,
-                                                       shape_functions=Nq)     
-        if operator == "N":
-            if n_y is None:
-                raise ValueError("n_y must be provided for hypersingular \
-                                 operator")
-            return self.integrator.hypersingular_layer(x = x,
-                                                      x_normal = n_x,
-                                                      y_phys = xi_eta,
-                                                      w_phys = w,
-                                                      shape_functions=Nq,
-                                                      n_y = n_y)
-        if operator == "NReg":
-            return self.integrator.hypersingular_layer_reg(x = x,
-                                        x_normal = n_x,
-                                        y_v0 = self.mesh.v0[elem_idx],
-                                        y_e1 = self.mesh.e1[elem_idx],
-                                        y_e2 = self.mesh.e2[elem_idx],
-                                        y_normals= self.mesh.n_hat[elem_idx],
-                                        xi_eta = xi_eta,
-                                        w = w,)
-        raise ValueError(f"Unsupported operator: {operator}")
-
-    def classify_elements(self, 
-                          x: np.ndarray, 
-                          node_idx: int) -> tuple[np.ndarray, 
-                                                  np.ndarray, 
-                                                  np.ndarray]:
-        """
-        Classify elements relative to a collocation node.
-
-        Args:
-            x (np.ndarray): Coordinates of the collocation node, shape (3,).
-            node_idx (int): Index of the node in the mesh.
-
-        Returns:
-            tuple[np.ndarray, np.ndarray, np.ndarray]: Arrays of element indices
-            corresponding to singular, near-singular, and regular categories.
-        """
-        singular = self.mesh.node_in_el[node_idx]
-        d = np.linalg.norm(self.mesh.centroids - x, axis=1)
-        near = np.where(d < self.near_threshold * self.mesh.char_length)[0]
-        near = np.setdiff1d(near, singular)
-        regular = np.setdiff1d(np.arange(self.Ne), np.union1d(singular, near))
-        return singular, near, regular
+    def _assemble_off_node(self, ops, verbose) -> dict[str, np.ndarray]:
+        """Off-node rows: mean over the interior points around each node."""
+        Nn = self.num_dofs
+        conn = self.mesh.mesh_elements.ravel()
+        weight = 1.0 / np.bincount(conn, minlength=Nn)
+        A = {op: np.zeros((Nn, Nn), dtype=np.complex128) for op in ops}
+        for row, local in self._off_node.iter_rows(ops, verbose):
+            node = conn[row]
+            for op in ops:
+                vals = local[op].ravel() * weight[node]
+                A[op][node] += (np.bincount(conn, vals.real, Nn)
+                                + 1j * np.bincount(conn, vals.imag, Nn))
+        return A
 
 
-# For backward compatibility, keep old name as alias
-CollocationAssembler = ContinuousAssembler
+class DiscontinuousAssembler(_CollocationAssembler):
+    """Collocation assembler for discontinuous P1 elements.
 
+    The collocation points lie inside the elements, so no Duffy rule is needed.
 
-class DiscontinuousAssembler:
+    Parameters
+    ----------
+    mesh : DiscontinuousP1Mesh
+        Element mesh.
+    integrator : ElementIntegratorCollocation
+        Element integrator, with the same wavenumber as the mesh.
+    quad_order : {1, 3, 7}, default 7
+        Number of points of the standard triangle rule.
+    near_threshold : float, default 2.0
+        Elements whose centroid is closer than this factor times their longest
+        edge are integrated with the near-singular rule.
+    edge_terms : bool, default True
+        Add the edge line integrals from the integration by parts to NReg. They
+        do not cancel between elements for discontinuous fields.
+    backend : {"auto", "numba", "numpy"}, default "auto"
+        "numba" uses compiled multi-core kernels (extra
+        ``sdypy-model[fast]``), "numpy" the reference path. "auto" uses numba
+        if it is installed.
+    n_threads : int, optional
+        Number of threads of the numba backend, limited to the maximum of
+        numba. By default numba's own setting (all cores).
+
+    Attributes
+    ----------
+    num_dofs : int
+        Number of rows and columns of the matrices.
+
+    Raises
+    ------
+    ValueError
+        Unknown backend.
+    ImportError
+        ``backend="numba"``, but numba is not installed.
     """
-    Collocation BEM assembler for discontinuous P1 elements.
-    
-    Key differences from continuous assembler:
-    - Collocation points are interior to elements (no singular integrals)
-    - System size is 3M × 3M (M = num_elements)
-    - No need for Duffy quadrature (collocation points avoid vertices)
-    - Telles quadrature still used for near-singular integrals
-    
-    Supports the same operators: S, D, Kp, NReg (raw hypersingular "N" is not
-    assemblable — see ContinuousAssembler).
-    """
-    
+    kind = "dc"
+
     def __init__(self,
                  mesh: DiscontinuousP1Mesh,
                  integrator: ElementIntegratorCollocation,
-                 quad_order: int = 3,
+                 quad_order: int = 7,
                  near_threshold: float = 2.0,
-                 precompute_telles: bool = True):
-        """
-        Initialize the discontinuous collocation assembler.
-        
-        Args:
-            mesh (DiscontinuousP1Mesh): Discontinuous element mesh.
-            integrator (ElementIntegratorCollocation): Local integration engine.
-            quad_order (int): Order of standard triangle quadrature. Default 3.
-            near_threshold (float): Distance factor for near-singular detection.
-                Default 2.0.
-            precompute_telles (bool): Pre-compute Telles quadrature for all
-                near-singular pairs. Default True for better performance.
-        """
-        self.element_mesh = mesh
-        self.mesh = mesh.mesh  # Base geometric mesh
-        self.integrator = integrator
-        self.quad_order = quad_order
-        self.near_threshold = near_threshold
-        
-        self.num_dofs = mesh.num_dofs
-        self.num_elements = mesh.num_elements
-        self.num_collocation = mesh.get_num_collocation_points()
-        
-        # Pre-compute quadrature on all elements (CRITICAL OPTIMIZATION)
-        self.xi_eta_reg, self.w_reg = standard_triangle_quad(quad_order)
-        self.N_reg = shape_functions_P1(self.xi_eta_reg)
-        
-        # Pre-compute physical quadrature points for ALL elements
-        # This saves ~20s per assembly by avoiding redundant computation!
-        yq, a2 = map_to_physical_triangle_batch(
-            self.xi_eta_reg, self.mesh.v0, self.mesh.e1, self.mesh.e2
-        )
-        self._y_reg = yq  # (M, Q, 3) - physical quad points
-        self._w_reg_phys = self.w_reg[None, :] * a2[:, None]  # (M, Q) - physical weights
-        
-        # Cache for Telles quadrature (geometry + weights)
-        self._telles_cache = {}  # Maps (coll_point_tuple, elem) -> (y_phys, w_phys, N)
-        
-        # Pre-compute Telles for all near-singular pairs
-        if precompute_telles:
-            self._precompute_telles_cache()
-            
-    def _precompute_telles_cache(self):
-        """
-        Pre-compute Telles quadrature for all near-singular element pairs.
-        
-        This can significantly speed up assembly by avoiding on-the-fly
-        computation during the main assembly loop.
-        """
-        print("Pre-computing Telles quadrature cache...")
-        
-        if self.element_mesh.collocation_strategy == "centroid":
-            # For centroid, collocation points are at element centroids
-            collocation_points = self.mesh.centroids
-        else:
-            collocation_points = self.element_mesh.collocation_points
-            
-        # Build cache
-        for coll_idx in range(len(collocation_points)):
-            x = collocation_points[coll_idx]
-            near, _ = self._classify_elements_discontinuous(x)
-            
-            for elem in near:
-                # This populates the cache
-                _ = self._get_telles_quad(x, elem)
-                
-        print(f"Cached {len(self._telles_cache)} Telles quadrature rules.")
-        
-    def assemble(self, operator: str, verbose: bool = True) -> np.ndarray:
-        """
-        Assemble the collocation matrix for a boundary operator.
-        
-        Args:
-            operator (str): One of {"S", "D", "Kp", "NReg"}. Raw "N" is not
-                assemblable and raises NotImplementedError.
-            verbose (bool): Show progress bar if True
-            
-        Returns:
-            np.ndarray: Dense matrix of shape (num_collocation, num_dofs)
-                For interior_shifted: (3M, 3M)
-                For centroid: (M, 3M) - overdetermined
-        """
-        if operator not in {"S", "D", "Kp", "N", "NReg"}:
-            raise ValueError(f"Unknown operator: {operator}")
-        if operator == "N":
-            raise NotImplementedError(
-                "The raw hypersingular operator 'N' cannot be assembled on a "
-                "boundary mesh: its 1/r^3 kernel is not integrable by the "
-                "Duffy/Telles rules on singular and near-singular element "
-                "pairs, so those contributions diverge under quadrature "
-                "refinement. Use the regularized form 'NReg' (what the "
-                "Burton-Miller solve uses)."
-            )
-            
-        A = np.zeros((self.num_collocation, self.num_dofs), dtype=np.complex128)
-        
-        # Handle different collocation strategies
-        if self.element_mesh.collocation_strategy == "centroid":
-            self._assemble_centroid(A, operator, verbose)
-        else:
-            self._assemble_interior_shifted(A, operator, verbose)
-            
+                 edge_terms: bool = True,
+                 backend: str = "auto",
+                 n_threads: int | None = None):
+        super().__init__(mesh, integrator, quad_order, near_threshold,
+                         backend, n_threads)
+        self.edge_terms = edge_terms
+        if edge_terms:
+            self._build_edge_table()
+
+    def _assemble_numpy(self, ops, verbose) -> dict[str, np.ndarray]:
+        """Assemble with NumPy (reference path, see ``iter_rows``)."""
+        A = {op: np.zeros((self.num_dofs, self.num_dofs),
+                          dtype=np.complex128) for op in ops}
+        for row, local in self.iter_rows(ops, verbose):
+            for op in ops:
+                A[op][row] = local[op].ravel()
         return A
-    
-    def _assemble_interior_shifted(self, 
-                                   A: np.ndarray, 
-                                   operator: str,
-                                   verbose: bool):
+
+    def iter_rows(self, ops: tuple[str, ...], verbose: bool = True):
+        """Compute the matrix rows one by one (NumPy path).
+
+        Near elements, including the one that contains the collocation point,
+        use the closed-form rule and all others the standard rule. NReg also
+        gets the edge terms if ``edge_terms`` is set.
+
+        Parameters
+        ----------
+        ops : tuple of str
+            Operators (see ``ElementIntegratorCollocation``).
+        verbose : bool, default True
+            Show a progress bar.
+
+        Yields
+        ------
+        row : int
+            Index of the collocation point.
+        local : dict of str to ndarray, shape (M, 3)
+            Element contributions of each operator. The arrays are reused:
+            consume them before the next iteration.
         """
-        Assembly for interior_shifted and vertex collocation strategies.
-        
-        Each DOF has its own collocation point.
+        m = self.mesh
+        em = self.element_mesh
+        Ne = m.num_elements
+        thr = self.near_threshold * m.char_length
+        grad_N = self._grad_N
+        local = {op: np.zeros((Ne, 3), dtype=np.complex128) for op in ops}
+        edges = "NReg" in ops and self.edge_terms
+
+        for row in tqdm(range(self.num_dofs),
+                        desc=f"Assembling {'/'.join(ops)} (discontinuous)",
+                        disable=not verbose):
+            x = em.collocation_points[row]
+            n_x = em.collocation_normals[row]
+            own = row // 3              # element containing x
+
+            d = np.linalg.norm(m.centroids - x, axis=1)
+            near_mask = d < thr
+            near_mask[own] = True  # own element always handled as near
+            reg = np.flatnonzero(~near_mask)
+            near_all = np.flatnonzero(near_mask)
+            for op in ops:
+                local[op][:] = 0.0
+
+            _near_elements(self.integrator, m, grad_N, local, ops, x, n_x,
+                           near_all, self._y_reg, self._w_reg,
+                           self._N_reg, own)
+
+            # regular elements
+            if reg.size:
+                res = self.integrator.fused_block(ops, x, n_x,
+                                                  self._y_reg[reg],
+                                                  self._w_reg[reg],
+                                                  self._N_reg, m.n_hat[reg],
+                                                  grad_N[reg])
+                for op in ops:
+                    local[op][reg] = res[op]
+
+            # edge terms (NReg)
+            if edges:
+                if near_all.size:
+                    local["NReg"][near_all] += self._edge(x, n_x, near_all,
+                                                          near=True)
+                if reg.size:
+                    local["NReg"][reg] += self._edge_regular_all(x, n_x)[reg]
+
+            yield row, local
+
+    def _build_edge_table(self, n_gauss: int = 6) -> None:
+        """Unique-edge data for the edge integrals on regular elements.
+
+        Each interior edge is shared by two elements, which traverse it in
+        opposite directions. The line integral is computed once per unique edge
+        (from the lower to the higher node index), and the orientation is
+        applied when it is scattered to the elements.
         """
-        for dof_idx in tqdm(range(self.num_dofs),
-                           desc=f"Assembling {operator} (discontinuous)",
-                           disable=not verbose):
-            x, n_x = self.element_mesh.get_collocation_point(dof_idx=dof_idx)
-            
-            # Classify elements (no singular elements since collocation is interior)
-            near, regular = self._classify_elements_discontinuous(x)
-            
-            # Process near elements with Telles quadrature
-            for elem in near:
-                yq, w_phys, Nq = self._get_telles_quad(x, elem)
-                
-                n_y = self.mesh.n_hat[elem:elem+1] if operator in {"D", "N"} \
-                    else None
-                
-                if operator == "NReg":
-                    # NReg uses different integration approach
-                    xi_eta, w = self._get_telles_quad_ref(x, elem)  # Get reference quad
-                    row = self._call_integrator(operator, x, n_x,
-                                               np.array([elem]),
-                                               xi_eta, w, None, n_y)
-                else:
-                    # Use pre-computed physical quadrature
-                    row = self._call_integrator(operator, x, n_x,
-                                               np.array([elem]),
-                                               yq[None, :, :],
-                                               w_phys[None, :],
-                                               Nq, n_y)
-                
-                # Add to matrix
-                dof_indices = self.element_mesh.get_dof_in_element(elem)
-                for local_dof, global_dof in enumerate(dof_indices):
-                    A[dof_idx, global_dof] += row[0, local_dof]
-            
-            # Process regular elements with standard quadrature
-            if len(regular) > 0:
-                if operator == "NReg":
-                    xi_eta, w = standard_triangle_quad(self.quad_order)
-                    vals = self._call_integrator(operator, x, n_x,
-                                                regular, xi_eta, w, None, None)
-                else:
-                    y_phys = self._y_reg[regular]
-                    w_phys = self._w_reg_phys[regular]
-                    n_y = self.mesh.n_hat[regular] if operator in {"D", "N"} \
-                        else None
-                    
-                    vals = self._call_integrator(operator, x, n_x, regular,
-                                                y_phys, w_phys, self.N_reg, n_y)
-                
-                # Add to matrix
-                for elem_idx, row in zip(regular, vals):
-                    dof_indices = self.element_mesh.get_dof_in_element(elem_idx)
-                    for local_dof, global_dof in enumerate(dof_indices):
-                        A[dof_idx, global_dof] += row[local_dof]
-    
-    def _assemble_centroid(self, 
-                          A: np.ndarray, 
-                          operator: str,
-                          verbose: bool):
+        m = self.mesh
+        conn = m.mesh_elements
+        start = conn
+        end = np.roll(conn, -1, axis=1)
+        lo = np.minimum(start, end)
+        hi = np.maximum(start, end)
+        keys = lo.astype(np.int64) * (m.num_nodes + 1) + hi
+        uniq, edge_id = np.unique(keys.ravel(), return_inverse=True)
+        self._edge_id = edge_id.reshape(conn.shape)            # (Ne, 3)
+        canon = start == lo                                     # (Ne, 3)
+        self._edge_sign = np.where(canon, 1.0, -1.0)
+        # canonical: (E0 -> start node, E1 -> end node);
+        # reversed:  (-E1 -> start node, -E0 -> end node)
+        self._edge_first = np.where(canon, 0, 1)
+
+        va = m.mesh_nodes[uniq // (m.num_nodes + 1)]
+        vb = m.mesh_nodes[uniq % (m.num_nodes + 1)]
+        dv = vb - va
+        L = np.linalg.norm(dv, axis=1)
+        t = dv / L[:, None]
+        g_s, g_w = gauss_legendre_1d(n_gauss)
+        y = va[:, None, :] + g_s[None, :, None] * dv[:, None, :]   # (Eu,P,3)
+        self._eu_t = t
+        self._eu_y = y
+        self._eu_c = np.cross(y, t[:, None, :])                    # y x t
+        self._eu_wL = g_w[None, :] * L[:, None]
+        self._eu_s = g_s
+
+    def _edge_regular_all(self, x: np.ndarray, n_x: np.ndarray) -> np.ndarray:
+        """Edge integrals with the regular Gauss rule, shape (M, 3).
+
+        Uses d·(t × n_x) = t·(n_x × x) - (y × t)·n_x with d = x - y.
         """
-        Assembly for centroid collocation strategy.
-        
-        One collocation point per element at centroid.
-        Results in overdetermined M × 3M system.
-        """
-        for elem_idx in tqdm(range(self.num_elements),
-                            desc=f"Assembling {operator} (discontinuous-centroid)",
-                            disable=not verbose):
-            x, n_x = self.element_mesh.get_collocation_point(elem_idx=elem_idx)
-            
-            near, regular = self._classify_elements_discontinuous(x)
-            
-            # Process all elements (near and regular)
-            all_elems = np.concatenate([near, regular]) if len(near) > 0 else regular
-            
-            for elem in all_elems:
-                # Use Telles for near, standard for regular
-                if elem in near:
-                    xi_eta, w = self._get_telles_quad(x, elem)
-                    yq, a2 = map_to_physical_triangle_batch(
-                        xi_eta,
-                        self.mesh.v0[elem:elem+1],
-                        self.mesh.e1[elem:elem+1],
-                        self.mesh.e2[elem:elem+1]
-                    )
-                    w_phys = w * a2[0]
-                    Nq = shape_functions_P1(xi_eta)
-                else:
-                    yq = self._y_reg[elem:elem+1]
-                    w_phys = self._w_reg_phys[elem:elem+1]
-                    Nq = self.N_reg
-                
-                n_y = self.mesh.n_hat[elem:elem+1] if operator in {"D", "N", "NReg"} \
-                    else None
-                
-                if operator == "NReg":
-                    if elem in near:
-                        xi_eta, w = self._get_telles_quad(x, elem)
-                    else:
-                        xi_eta, w = standard_triangle_quad(self.quad_order)
-                    row = self._call_integrator(operator, x, n_x,
-                                               np.array([elem]),
-                                               xi_eta, w, None, n_y)
-                else:
-                    row = self._call_integrator(operator, x, n_x,
-                                               np.array([elem]),
-                                               yq[0][None, :, :] if elem in near 
-                                               else yq,
-                                               w_phys[None, :] if elem in near 
-                                               else w_phys,
-                                               Nq, n_y)
-                
-                dof_indices = self.element_mesh.get_dof_in_element(elem)
-                for local_dof, global_dof in enumerate(dof_indices):
-                    A[elem_idx, global_dof] += row[0, local_dof]
-    
-    def _classify_elements_discontinuous(self, 
-                                        x: np.ndarray) -> tuple[np.ndarray, 
-                                                                np.ndarray]:
-        """
-        Classify elements as near or regular (no singular elements).
-        
-        Args:
-            x (np.ndarray): Collocation point, shape (3,)
-            
-        Returns:
-            tuple: (near_elements, regular_elements)
-        """
-        d = np.linalg.norm(self.mesh.centroids - x, axis=1)
-        near = np.where(d < self.near_threshold * self.mesh.char_length)[0]
-        regular = np.setdiff1d(np.arange(self.num_elements), near)
-        return near, regular
-    
-    def _get_telles_quad(self, 
-                        x: np.ndarray, 
-                        elem: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Get or compute Telles quadrature for near-singular element.
-        
-        Now returns (y_phys, w_phys, N_vals) - fully pre-computed physical quadrature.
-        
-        Args:
-            x (np.ndarray): Collocation point
-            elem (int): Element index
-            
-        Returns:
-            tuple: (y_phys, w_phys, N_vals)
-                y_phys: Physical quad points, shape (Q, 3)
-                w_phys: Physical weights, shape (Q,)
-                N_vals: Shape function values, shape (Q, 3)
-        """
-        # Create cache key from position and element
-        key = (tuple(np.round(x, 8)), elem)  # Round to avoid float precision issues
-        
-        if key not in self._telles_cache:
-            # Compute Telles transformation in reference space
-            xi_star, eta_star = barycentric_projection(
-                x, self.mesh.v0[elem], self.mesh.e1[elem], self.mesh.e2[elem]
-            )
-            xi_eta, w = telles_rule(u_star=xi_star, v_star=eta_star, n_leg=10)
-            
-            # Map to physical space ONCE
-            yq, a2 = map_to_physical_triangle_batch(
-                xi_eta,
-                self.mesh.v0[elem:elem+1],
-                self.mesh.e1[elem:elem+1],
-                self.mesh.e2[elem:elem+1]
-            )
-            w_phys = w * a2[0]
-            N_vals = shape_functions_P1(xi_eta)
-            
-            # Cache physical quantities AND reference quadrature (for NReg)
-            self._telles_cache[key] = (yq[0], w_phys, N_vals, xi_eta, w)
-            
-        result = self._telles_cache[key]
-        return result[0], result[1], result[2]  # y_phys, w_phys, N_vals
-    
-    def _get_telles_quad_ref(self, x: np.ndarray, elem: int) -> tuple[np.ndarray, np.ndarray]:
-        """Get reference Telles quadrature (for NReg operator)."""
-        key = (tuple(np.round(x, 8)), elem)
-        if key in self._telles_cache:
-            result = self._telles_cache[key]
-            return result[3], result[4]  # xi_eta, w
-        
-        # Compute if not cached
-        xi_star, eta_star = barycentric_projection(
-            x, self.mesh.v0[elem], self.mesh.e1[elem], self.mesh.e2[elem]
-        )
-        return telles_rule(u_star=xi_star, v_star=eta_star, n_leg=10)
-    
-    def _call_integrator(self,
-                        operator: str,
-                        x: np.ndarray,
-                        n_x: np.ndarray | None,
-                        elem_idx: np.ndarray,
-                        xi_eta: np.ndarray,
-                        w: np.ndarray,
-                        Nq: np.ndarray | None,
-                        n_y: np.ndarray | None = None) -> np.ndarray:
-        """
-        Dispatch to the correct integrator method.
-        
-        Same signature as ContinuousAssembler.call_integrator
-        """
-        if operator == "S":
-            return self.integrator.single_layer(x=x, y_phys=xi_eta,
-                                               w_phys=w, shape_functions=Nq)
-        if operator == "D":
-            if n_y is None:
-                raise ValueError("n_y required for double-layer operator")
-            return self.integrator.double_layer(x=x, y_phys=xi_eta,
-                                               w_phys=w, shape_functions=Nq, n_y=n_y)
-        if operator == "Kp":
-            return self.integrator.adjoint_double_layer(x=x, x_normal=n_x,
-                                                       y_phys=xi_eta,
-                                                       w_phys=w, shape_functions=Nq)
-        if operator == "N":
-            if n_y is None:
-                raise ValueError("n_y required for hypersingular operator")
-            return self.integrator.hypersingular_layer(x=x, x_normal=n_x,
-                                                      y_phys=xi_eta,
-                                                      w_phys=w, shape_functions=Nq, n_y=n_y)
-        if operator == "NReg":
-            return self.integrator.hypersingular_layer_reg(
-                x=x, x_normal=n_x,
-                y_v0=self.mesh.v0[elem_idx],
-                y_e1=self.mesh.e1[elem_idx],
-                y_e2=self.mesh.e2[elem_idx],
-                y_normals=self.mesh.n_hat[elem_idx],
-                xi_eta=xi_eta, w=w
-            )
-        raise ValueError(f"Unsupported operator: {operator}")
+        k = self.integrator.k
+        d = x[None, None, :] - self._eu_y
+        r = np.sqrt(np.einsum("epi,epi->ep", d, d))
+        dGr = dG_dr(r, G(r, k), k)
+        proj = (self._eu_t @ np.cross(n_x, x))[:, None] - self._eu_c @ n_x
+        f = -dGr / r * proj * self._eu_wL                         # (Eu, P)
+        E = np.stack([f @ (1.0 - self._eu_s), f @ self._eu_s], axis=1)
+        sign = self._edge_sign
+        first = self._edge_first
+        ca = sign * E[self._edge_id, first]                       # (Ne, 3)
+        cb = sign * E[self._edge_id, 1 - first]
+        out = ca.astype(np.complex128)
+        out += np.roll(cb, 1, axis=1)   # end node of edge a is node a+1
+        return out
+
+    def _edge(self, x: np.ndarray, n_x: np.ndarray, elems: np.ndarray,
+              near: bool) -> np.ndarray:
+        """Edge integrals for the elements ``elems``, shape (K, 3)."""
+        return self.integrator.edge_terms(x, n_x,
+                                          self.mesh.v0[elems],
+                                          self.mesh.e1[elems],
+                                          self.mesh.e2[elems],
+                                          near=near,
+                                          n_gauss=10 if near else 6)

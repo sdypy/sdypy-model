@@ -59,8 +59,13 @@ Lower-level building blocks
 .. autoclass:: sdypy.model.acoustic_external.Mesh
    :members:
 
-.. autoclass:: sdypy.model.acoustic_external.CollocationAssembler
+.. autoclass:: sdypy.model.acoustic_external.ContinuousAssembler
    :members:
+   :inherited-members:
+
+.. autoclass:: sdypy.model.acoustic_external.DiscontinuousAssembler
+   :members:
+   :inherited-members:
 
 .. autoclass:: sdypy.model.acoustic_external.Body
    :members:

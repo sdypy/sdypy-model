@@ -7,11 +7,11 @@ with uniform radial velocity (monopole-like radiation).
 The analytical surface pressure for a pulsating sphere of radius `a`
 with uniform normal velocity v0 is:
 
-    p_surface = (rho0 * c0 * v0) * (j * k * a) / (1 + j * k * a)
+    p_surface = (rho0 * c0 * v0) * (-j * k * a) / (1 - j * k * a)
 
 and the field pressure at distance r >= a is:
 
-    p(r) = p_surface * (a / r) * exp(-j * k * (r - a))
+    p(r) = p_surface * (a / r) * exp(j * k * (r - a))
 """
 
 import os
@@ -22,22 +22,6 @@ matplotlib.use("Agg")  # headless: write figures to file, no display needed
 import matplotlib.pyplot as plt
 
 from sdypy.model.acoustic_external import AcousticExternalProblem
-
-
-def evaluate_field_batched(prob, pts, chunk=4000):
-    """Evaluate the velocity potential in chunks to keep peak memory bounded.
-
-    ``evaluate_field`` builds a dense (n_points x n_dof x n_quad) intermediate,
-    so a large grid (e.g. 200x200) can need many GB at once. Splitting the
-    evaluation points into chunks caps the peak memory at the chunk size.
-    Returns the potential ``phi``; convert to pressure with ``p = j ω ρ φ``.
-    """
-    out = np.empty(pts.shape[0], dtype=complex)
-    for i in range(0, pts.shape[0], chunk):
-        out[i:i + chunk] = prob.evaluate_field(
-            pts[i:i + chunk], verbose=False
-        )
-    return out
 
 
 # =============================================================================
@@ -111,7 +95,7 @@ print(f"\n  max |p| on boundary (BEM) = {p_max:.4e} Pa")
 k  = 2 * np.pi * FREQ / C0
 omega = 2 * np.pi * FREQ
 ka = k * A
-p_surface_analytical = (RHO * C0 * V0) * (1j * ka) / (1 + 1j * ka)
+p_surface_analytical = (RHO * C0 * V0) * (-1j * ka) / (1 - 1j * ka)
 p_surface_bem_mean = np.mean(p_bem)
 print(f"  Analytical p_surface       = {np.abs(p_surface_analytical):.4e} Pa")
 print(f"  BEM mean p_surface         = {np.abs(p_surface_bem_mean):.4e} Pa")
@@ -131,7 +115,7 @@ YY = np.zeros_like(XX)
 field_pts = np.column_stack([XX.ravel(), YY.ravel(), ZZ.ravel()])
 
 print(f"\nEvaluating pressure field on {field_pts.shape[0]} points ...")
-phi_field = evaluate_field_batched(prob, field_pts)       # velocity potential
+phi_field = prob.evaluate_field(field_pts, verbose=False)  # velocity potential
 p_field = 1j * omega * RHO * phi_field                    # pressure  p = j ω ρ φ
 p_field = p_field.reshape(XX.shape)
 
@@ -141,7 +125,7 @@ r_grid = np.sqrt(XX**2 + YY**2 + ZZ**2)
 mask_out = r_grid >= A
 p_analytical[mask_out] = (
     p_surface_analytical * (A / r_grid[mask_out])
-    * np.exp(-1j * k * (r_grid[mask_out] - A))
+    * np.exp(1j * k * (r_grid[mask_out] - A))
 )
 
 # Compute error on evaluation grid (outside sphere)
@@ -181,7 +165,7 @@ fig.colorbar(im1, ax=axes[0,1])
 r_line = np.linspace(A, extent, 200)
 line_pts = np.column_stack([r_line, np.zeros_like(r_line), np.zeros_like(r_line)])
 p_line_bem = 1j * omega * RHO * prob.evaluate_field(line_pts, verbose=False)
-p_line_ana = p_surface_analytical * (A / r_line) * np.exp(-1j * k * (r_line - A))
+p_line_ana = p_surface_analytical * (A / r_line) * np.exp(1j * k * (r_line - A))
 
 ax2 = axes[1,0]
 ax2.semilogy(r_line*1e3, np.abs(p_line_bem), "b-", label="BEM", lw=2)
@@ -194,7 +178,7 @@ ax2.legend(); ax2.grid(True, alpha=0.3)
 # Relative error map
 im3 = axes[1,1].pcolormesh(XX*1e3, ZZ*1e3,
                            np.where(mask_out, rel_error * 100, np.nan),
-                           shading="auto", cmap="hot", vmin=0, vmax=40)
+                           shading="auto", cmap="hot", vmin=0, vmax=1)
 axes[1,1].set_title("Relative error [%]")
 axes[1,1].set_xlabel("x [mm]"); axes[1,1].set_ylabel("z [mm]")
 fig.colorbar(im3, ax=axes[1,1])
@@ -221,6 +205,7 @@ sphere_mesh["p_bem"] = np.abs(p_bem)
 pv.set_plot_theme("document")
 pl = pv.Plotter(off_screen=True)
 pl.add_mesh(sphere_mesh, scalars="p_bem", cmap="magma",
+            clim=[0.95 * p_max, 1.05 * p_max],
             show_edges=True, edge_color="gray", smooth_shading=True)
 pl.add_title(f"Boundary pressure |p|  (f = {FREQ:.0f} Hz)", font_size=12)
 mesh_path = os.path.join(out_dir, "pulsating_sphere_boundary_pressure.png")

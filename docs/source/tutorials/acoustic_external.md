@@ -129,18 +129,18 @@ p_surface = 1j * omega * RHO * phi
 ```
 
 For the pulsating sphere the analytical solution for the surface pressure is
-$p_\text{s} = \rho_0 c_0 v_0 \, \dfrac{jka}{1 + jka}$ with $k = \omega/c_0$. At
-500 Hz ($ka = 1.37$) the BEM solution matches it to about **5 %**:
+$p_\text{s} = \rho_0 c_0 v_0 \, \dfrac{-jka}{1 - jka}$ with $k = \omega/c_0$. At
+500 Hz ($ka = 1.37$) the BEM solution matches it to about **0.1 %**:
 
 ```python
 k  = omega / C0
 ka = k * A
-p_surface_analytical = (RHO * C0 * V0) * (1j * ka) / (1 + 1j * ka)
+p_surface_analytical = (RHO * C0 * V0) * (-1j * ka) / (1 - 1j * ka)
 
-rel_err = abs(np.abs(np.mean(p_surface)) - np.abs(p_surface_analytical)) \
+rel_err = np.mean(np.abs(p_surface - p_surface_analytical)) \
           / np.abs(p_surface_analytical)
 print(f"ka = {ka:.3f},  relative error = {rel_err * 100:.2f} %")
-# ka = 1.374,  relative error = 5.19 %
+# ka = 1.374,  relative error = 0.09 %
 ```
 
 The boundary pressure is nearly uniform over the sphere, as expected for a
@@ -166,10 +166,9 @@ phi_field = prob.evaluate_field(pts, verbose=False)   # velocity potential φ
 p_field = (1j * omega * RHO * phi_field).reshape(XX.shape)
 ```
 
-```{warning}
-`evaluate_field` builds a dense `(n_points × n_dof × n_quad)` intermediate, so a
-large grid (e.g. 200×200) can need several GB at once. For large grids, evaluate the field partially, in multiple chunks of a few thousand points and concatenate — see the helper
-`evaluate_field_batched` in the shipped example.
+```{note}
+`evaluate_field` works through the points in batches. Peak memory is about 0.9 GB
+per 1000 triangles. For large meshes, pass fewer than 2000 points at a time.
 ```
 
 The pictures below show an analyticaly computed pressure field on a $x-z$ plane compared to the resulting pressure field from BE. We can see that the solutions coincide greatly.
@@ -204,39 +203,28 @@ prob = AcousticExternalProblem(
     boundary_condition=vn, boundary_condition_type="Neumann",
     freq=FREQ,
     use_burton_miller=True,     # combined formulation
-    alpha_bm=1j,                # coupling parameter (default 1j)
+    alpha_bm=1j,                # coupling parameter (default 1j) or "regularized"
 )
 ```
 
-```{important}
-Burton–Miller is a tool for **robustness near the spurious resonance
-frequencies**, not a general accuracy upgrade. It assembles an extra
-(hypersingular) operator and, **away from** those frequencies, is often
-**less accurate** than the plain direct solve. For the pulsating sphere at
-500 Hz (well clear of any spurious frequency, `res = 30`) the direct
-formulation gives a ≈ 5 % surface-pressure error, while Burton–Miller gives
-≈ 17 %:
+With continuous elements, Burton–Miller uses collocation points inside the
+triangles instead of at the nodes, because the hypersingular equation is
+inaccurate at the nodes. The solution still has one value per node.
 
-| Formulation | `use_burton_miller` | Surface-pressure error @ 500 Hz |
-|---|---|---|
-| Direct      | `False` | ≈ 5 %  |
-| Burton–Miller | `True` | ≈ 17 % |
+The table shows the surface-pressure error for the pulsating sphere. $ka = \pi$ is
+its first fictitious eigenfrequency (≈ 1143 Hz for $a = 0.15$ m). The direct
+formulation fails there, also on finer meshes:
 
-**Near an internal resonance the roles reverse.** At $ka = \pi$ (the first
-fictitious eigenfrequency of the sphere, ≈ 1143 Hz for $a = 0.15$ m) the direct
-formulation is polluted and **does not converge** under mesh refinement, while
-Burton–Miller converges normally:
+| $ka$ | Mesh (`res`) | Direct error | Burton–Miller error |
+|---|---|---|---|
+| 1.37 | 30 | 0.1 % | 0.2 % |
+| $\pi$ | 20 | > 900 % | 0.7 % |
+| $\pi$ | 30 | > 900 % | 0.3 % |
+| $\pi$ | 40 | > 900 % | 0.2 % |
 
-| Mesh (`res`) | Direct error | Burton–Miller error |
-|---|---|---|
-| 20 | ≈ 90 % | ≈ 34 % |
-| 30 | ≈ 93 % | ≈ 21 % |
-| 40 | ≈ 95 % | ≈ 14 % |
-
-**Rule of thumb:** leave `use_burton_miller=False` for ordinary radiation
-problems; switch it on when you sweep a frequency band that approaches the
-body's internal resonances, where the direct solution breaks down.
-```
+**Rule of thumb:** keep `use_burton_miller=True` (default). The direct formulation
+assembles fewer operators and is faster. Use it only well below the first
+fictitious eigenfrequency of the body.
 
 ## Continuous vs discontinuous elements
 
@@ -254,7 +242,9 @@ The `assembler_type` selects how the boundary unknowns are interpolated:
 (reusing-the-model-across-a-frequency-sweep)=
 ## Reusing the model across a frequency sweep
 
-Assembling the operator matrices is the expensive step. To sweep frequencies on
+Assembling the operator matrices is the expensive step. It is much faster with
+numba (`pip install "sdypy-model[fast]"`), which is used automatically if it is
+installed. To sweep frequencies on
 the **same** mesh, call `set_frequency()` between solves — it updates the
 wavenumber and invalidates the cached matrices so the next `solve_problem()`
 re-assembles at the new frequency. `set_boundary_condition()` likewise updates the

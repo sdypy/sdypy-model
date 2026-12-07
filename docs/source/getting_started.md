@@ -35,9 +35,10 @@ sd.model.AcousticExternalProblem   # exterior acoustic BEM
 
 ### Optional dependencies
 
-Some extras are only needed for running the bundled examples or for development:
+Some extras speed up the package, or are needed only for the examples or for development:
 
 ```console
+$ pip install "sdypy-model[fast]"       # adds numba for faster acoustic BEM assembly
 $ pip install "sdypy-model[examples]"   # adds matplotlib for the example scripts
 $ pip install "sdypy-model[dev]"        # docs + test tooling (sphinx, pytest, ...)
 ```

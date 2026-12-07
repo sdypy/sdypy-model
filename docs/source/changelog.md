@@ -4,6 +4,37 @@ All notable changes to **sdypy-model** are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `sdypy-model[fast]`: multi-core assembly of the acoustic BEM matrices with numba.
+- `AcousticExternalProblem(alpha_bm="regularized")` selects the Burton–Miller
+  coupling from the frequency and the size of the body.
+
+### Changed
+- The solver in `acoustic_external` is replaced by
+  [Acoustic_BEM](https://github.com/kristofcufar/Acoustic_BEM) 1.0.0. The interface
+  of `AcousticExternalProblem` is unchanged, but its results are more accurate.
+- Continuous elements with Burton–Miller use collocation points inside the elements.
+- `BEMSolver`: `potential_BC` -> `phi`, `velocity_BC` -> `q` (the old names still
+  work and emit `DeprecationWarning`). `get_solution_at_geometric_nodes` takes
+  `"phi"` or `"q"`. `solve_burton_miller` uses `alpha="regularized"` by default.
+- `DiscontinuousP1Mesh`: default `shift_factor` 0.15 -> 0.4. Assemblers: default
+  `quad_order` 3 -> 7.
+
+### Removed
+- Lower-level parts of `acoustic_external`: the single-operator methods of
+  `ElementIntegratorCollocation` (such as `single_layer`), the
+  `collocation_strategy` argument of `DiscontinuousP1Mesh`, the `precompute_telles`
+  argument of `DiscontinuousAssembler`, the Telles and refined quadrature rules, and
+  helper methods of `Body`, `Mesh`, the element meshes and the assemblers.
+
+### Fixed
+- Free terms of the boundary integral equations, for continuous and discontinuous
+  elements.
+- Field values close to the surface.
+- The documented time convention is `e^{-jωt}`, as in the code.
+
 ## [0.3.1] — 2026-11-17
 
 ### Fixed

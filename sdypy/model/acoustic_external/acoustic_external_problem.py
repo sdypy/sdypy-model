@@ -60,9 +60,10 @@ class AcousticExternalProblem:
     use_burton_miller : bool, optional
         If ``True`` (default) solves the Burton–Miller combined formulation
         to suppress spurious internal resonances.
-    alpha_bm : complex, optional
+    alpha_bm : complex or "regularized", optional
         Coupling parameter for the Burton–Miller formulation.
-        Default is ``1j``.
+        Default is ``1j``.  ``"regularized"`` selects it from the frequency and
+        the size of the body; the mesh must be closed.
     quad_order : int, optional
         Order of the standard triangle quadrature rule (1, 3, or 7).
         Default is 3.
@@ -118,7 +119,7 @@ class AcousticExternalProblem:
         freq: float | None = None,
         assembler_type: str = "continuous",
         use_burton_miller: bool = True,
-        alpha_bm: complex = 1j,
+        alpha_bm: complex | str = 1j,
         quad_order: int = 3,
         near_threshold: float = 2.0,
         *,
@@ -194,15 +195,17 @@ class AcousticExternalProblem:
         self.integrator = ElementIntegratorCollocation(k=self.bem_mesh.k)
 
         if assembler_type == "continuous":
-            element_mesh = ContinuousP1Mesh(self.bem_mesh)
+            # Burton-Miller is inaccurate with collocation at the nodes
+            element_mesh = ContinuousP1Mesh(
+                self.bem_mesh,
+                collocation="off_node" if use_burton_miller else "vertex",
+            )
             self.assembler = ContinuousAssembler(
-                self.bem_mesh, self.integrator,
+                element_mesh, self.integrator,
                 quad_order=quad_order, near_threshold=near_threshold,
             )
         elif assembler_type == "discontinuous":
-            element_mesh = DiscontinuousP1Mesh(
-                self.bem_mesh, collocation_strategy="interior_shifted",
-            )
+            element_mesh = DiscontinuousP1Mesh(self.bem_mesh)
             self.assembler = DiscontinuousAssembler(
                 element_mesh, self.integrator,
                 quad_order=quad_order, near_threshold=near_threshold,
@@ -307,9 +310,7 @@ class AcousticExternalProblem:
         ----------
         ops : tuple of str, optional
             Operators to assemble.  Any subset of
-            ``{"S", "D", "Kp", "NReg"}``.  The raw hypersingular ``"N"`` is not
-            assemblable (divergent on singular/near-singular pairs) and raises
-            ``NotImplementedError``; use ``"NReg"`` instead.
+            ``{"S", "D", "Kp", "NReg"}``.
             Default is ``("S", "D", "Kp", "NReg")``.
         verbose : bool, optional
             Show progress bars during assembly.
@@ -389,7 +390,7 @@ class AcousticExternalProblem:
             )
 
         self._phi = phi
-        self._q = self.solver.velocity_BC
+        self._q = self.solver.q
         return self._phi, self._q
 
     # ── Field evaluation ──────────────────────────────────────────────────────
