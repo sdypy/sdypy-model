@@ -17,7 +17,7 @@ is the curated `__all__` in `sdypy/model/__init__.py`.
 Use `uv`. Supported Python versions: `requires-python` in `pyproject.toml`.
 
 ```console
-uv venv && uv pip install -e ".[dev,qt]"   # dev install; `qt` adds the Qt binding
+uv venv && uv pip install -e ".[dev]"   # dev install; the `test` extra brings the Qt binding
 QT_QPA_PLATFORM=offscreen pytest           # headless tests need the offscreen Qt platform
 python -m build                            # sdist + wheel
 ```

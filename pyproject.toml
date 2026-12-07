@@ -53,11 +53,16 @@ docs = [
     "sphinx-copybutton>=0.5.2",
     "myst-parser",
 ]
+test = [
+    "pytest",
+    "ipywidgets",
+    "sdypy-model[qt]",
+]
 dev = [
     "sdypy-model[docs]",
+    "sdypy-model[test]",
     "twine",
     "wheel",
-    "pytest",
     "build",
     "flake8",
     "matplotlib",
