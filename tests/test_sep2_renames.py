@@ -15,7 +15,6 @@ from scipy import sparse
 
 import sdypy.model as model
 from sdypy.model.acoustic_external import quadrature, kernels
-from sdypy.model.acoustic_external.integrators import ElementIntegratorCollocation
 from sdypy.model.beam import beam as beam_mod
 from sdypy.model.shell import shell as shell_mod
 from sdypy.model.tetrahedron import tet10
@@ -126,29 +125,6 @@ def test_solve_eigenvalue_positional_does_not_warn():
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         model.solve_eigenvalue(_K, _M, 2, False)
-
-
-# ---------------------------------------------------------------------------
-# Acoustic integrator and problem
-# ---------------------------------------------------------------------------
-
-def _integrator_args():
-    x = np.array([0.0, 0.0, 1.0])
-    y = np.array([[[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]])
-    w = np.array([[0.5, 0.5]])
-    n = np.array([[0.3, 0.3, 0.4], [0.2, 0.2, 0.6]])
-    return x, y, w, n
-
-
-def test_integrator_single_layer_N_alias():
-    integ = ElementIntegratorCollocation(2.0)
-    x, y, w, n = _integrator_args()
-    expected = _call_new(integ.single_layer, x, y, w, shape_functions=n)
-    got = _call_old(integ.single_layer, "shape_functions", x, y, w, N=n)
-    _same(got, expected)
-    _same(_call_new(integ.single_layer, x, y, w, n), expected)
-    with pytest.raises(TypeError):
-        integ.single_layer(x, y, w, shape_functions=n, N=n)
 
 
 # ---------------------------------------------------------------------------

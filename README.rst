@@ -89,9 +89,11 @@ returns the velocity potential ``φ`` on the boundary, from which the pressure
    phi_field = prob.evaluate_field(pts)        # velocity potential φ
    p = 1j * 2 * np.pi * prob.freq * prob.density * phi_field   # pressure p = jωρφ [Pa]
 
+Install ``sdypy-model[fast]`` for faster, multi-core assembly with numba.
+
 Use ``set_frequency()`` / ``set_boundary_condition()`` to reuse the assembled
 model across a frequency sweep without rebuilding the mesh. All quantities are
-in SI units and the complex time convention is ``e^{jωt}``. A complete,
+in SI units and the complex time convention is ``e^{-jωt}``. A complete,
 validated example (pulsating sphere vs. the analytical solution) is in
 `examples/acoustic_external_example.py
 <https://github.com/sdypy/sdypy-model/blob/master/examples/acoustic_external_example.py>`_.

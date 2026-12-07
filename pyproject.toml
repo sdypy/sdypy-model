@@ -44,6 +44,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+fast = [
+    "numba>=0.60",
+]
 qt = [
     "pyqt6",
 ]
