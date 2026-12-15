@@ -115,7 +115,9 @@ def test_solve_eigenvalue_aliases():
         kwargs = dict(stiffness_matrix=_K, mass_matrix=_M, n_modes=2, convert_to_hz=False)
         value = kwargs.pop(new)
         got = _call_old(model.solve_eigenvalue, new, **kwargs, **{old: value})
-        _same(got[0], expected[0])  # eigenvectors are defined up to sign
+        # eigsh starts from a random vector, so repeated solves differ by
+        # round-off; eigenvectors are defined up to sign and not compared.
+        np.testing.assert_allclose(got[0], expected[0], rtol=1e-10)
     with pytest.raises(TypeError):
         model.solve_eigenvalue(_K, _M, 2, False, K=_K)
     with pytest.raises(TypeError):
