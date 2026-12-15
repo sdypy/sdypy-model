@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse.linalg import eigsh
 from scipy import sparse
 
-from tqdm.notebook import tqdm
+from tqdm.auto import tqdm
 
 from .mass_tet_basis import mass_tet10
 from .._deprecation import DeprecatedAttribute, reject_both, require
