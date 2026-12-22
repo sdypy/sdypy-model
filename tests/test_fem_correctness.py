@@ -7,6 +7,7 @@ Tests
 2. solve_eigenvalue on an analytic 2-DOF mass-spring system
 3. pyLump 1-DOF lumped spring-mass
 4. Matrix properties (symmetry, positive-semi-definiteness) for Shell and Tetrahedron
+5. Tetrahedron.S_matrix vs finite differences
 """
 
 import numpy as np
@@ -395,3 +396,65 @@ class TestTetrahedronMatrixProperties:
             f"Tetrahedron M has significantly negative eigenvalues: "
             f"min={eigvals.min():.3e}, tol={tol:.3e}"
         )
+
+
+# ---------------------------------------------------------------------------
+# TEST 5 — Tetrahedron eigenvalue and eigenvector sensitivity
+# ---------------------------------------------------------------------------
+
+class TestTetrahedronSensitivity:
+    """
+    Two tet10 elements that share a face, free-free. The body is asymmetric,
+    so the elastic modes are distinct and their eigenvectors are unique up to
+    the sign.
+    """
+
+    MODES = [6, 8]   # modes 0-5 are rigid-body modes
+    STEP = 1e-3      # change of Young's modulus of the first element
+
+    def _solved(self, young_modulus):
+        corners = np.array([[0, 0, 0], [1.3, 0.1, 0], [0.2, 0.9, 0],
+                            [0.1, 0, 1.1], [1, 1.2, 1.4]], dtype=float)
+        nodes = list(corners)
+        midside = {}
+        elements = []
+        for a, b, c, d in [(0, 1, 2, 3), (1, 2, 3, 4)]:
+            if np.linalg.det(corners[[b, c, d]] - corners[a]) < 0:
+                b, c = c, b
+            element = [a, b, c, d]
+            for edge in [(a, b), (b, c), (a, c), (a, d), (b, d), (c, d)]:
+                edge = tuple(sorted(edge))
+                if edge not in midside:
+                    midside[edge] = len(nodes)
+                    nodes.append(corners[list(edge)].mean(axis=0))
+                element.append(midside[edge])
+            elements.append(element)
+
+        tet = model.Tetrahedron(
+            nodes=np.array(nodes), elements=np.array(elements),
+            young_modulus=np.array(young_modulus), density=np.ones(2),
+            poisson_ratio=0.3, calc_n_freq=12,
+        )
+        tet.solve()
+        return tet
+
+    def test_S_matrix_matches_finite_difference(self, monkeypatch):
+        # Same state as an installation without ipywidgets.
+        monkeypatch.setattr("tqdm.notebook.IProgress", None)
+
+        tet = self._solved([100.0, 130.0])
+        S = tet.S_matrix(mode_idx=self.MODES, derivative_young_modulus_idx=[0])
+        S_val = S[:2, 0]
+        S_vec = S[2:, 0].reshape(-1, 2)
+
+        changed = self._solved([100.0 + self.STEP, 130.0])
+        fd_val = (changed.eigval - tet.eigval)[self.MODES] / self.STEP
+        np.testing.assert_allclose(S_val, fd_val, rtol=1e-3)
+
+        for i, mode in enumerate(self.MODES):
+            phi = tet.eigvec[:, mode]
+            phi_changed = changed.eigvec[:, mode]
+            phi_changed = phi_changed * np.sign(phi_changed @ phi)
+            fd_vec = (phi_changed - phi) / self.STEP
+            error = np.linalg.norm(S_vec[:, i] - fd_vec)
+            assert error < 1e-3 * np.linalg.norm(fd_vec)

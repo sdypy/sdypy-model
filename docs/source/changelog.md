@@ -4,6 +4,12 @@ All notable changes to **sdypy-model** are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- `Tetrahedron.S_matrix` works without `ipywidgets`. The progress bar is a
+  notebook widget only where one is available.
+
 ## [0.3.1] — 2026-11-17
 
 ### Fixed
