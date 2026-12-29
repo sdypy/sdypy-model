@@ -129,11 +129,6 @@ class TestSolveEigenvalue2DOF:
 
     The characteristic equation det(K - lam*M) = 0:
         (2k - lam*m)^2 - k^2 = 0  =>  lam = k/m  or  3k/m
-
-    Note: solve_eigenvalue branches on sparse vs dense input.  The dense path
-    calls ``scipy.linalg.eigh(K, M=M)`` which fails in scipy >= 1.17 because
-    the second argument is named ``b``, not ``M``.  We therefore exercise the
-    sparse path (scipy.sparse.linalg.eigsh) which is the working branch.
     """
 
     k = 1000.0   # N/m
@@ -160,6 +155,19 @@ class TestSolveEigenvalue2DOF:
         K = sparse.csc_matrix(K_dense)
         M = sparse.csc_matrix(M_dense)
         return K, M
+
+    @pytest.mark.parametrize("n_modes", [None, 1])
+    def test_dense_eigenpairs(self, n_modes):
+        # A non-unit mass distinguishes the generalized problem from K v = λ v.
+        K = self.k * np.array([[2., -1.], [-1., 2.]])
+        M = 2.0 * np.eye(2)
+        expected = np.array([self.k / 2, 3 * self.k / 2])[:n_modes]
+
+        values, vectors = model.solve_eigenvalue(K, M, n_modes=n_modes)
+
+        np.testing.assert_allclose(values, expected)
+        assert vectors.shape == (2, len(expected))
+        np.testing.assert_allclose(K @ vectors, (M @ vectors) * values)
 
     def test_raw_eigenvalues_match_analytic(self, KM_sparse, analytic_omega2):
         K, M = KM_sparse
