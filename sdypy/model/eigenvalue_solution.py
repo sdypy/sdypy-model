@@ -56,7 +56,8 @@ def solve_eigenvalue(stiffness_matrix=None, mass_matrix=None, n_modes=None,
 
         eigenvalues, eigenvectors = eigsh(K, M=M, k=n_modes, sigma=0, which='LM')
     else:
-        eigenvalues, eigenvectors = eigh(K, M=M)
+        subset = None if n_modes is None else (0, n_modes - 1)
+        eigenvalues, eigenvectors = eigh(K, M, subset_by_index=subset)
 
     if convert_to_hz:
         eigenvalues = np.sqrt(eigenvalues) / (2 * np.pi)
